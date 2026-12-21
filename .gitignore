@@ -34,3 +34,17 @@ speed_test_files/
 
 # Compiled binaries
 algorithm/s3ca/src/*.exe
+
+# Speed and memory of this computer (profiles.calibrate)
+new_algorithm/profiles/local/
+
+# Papers
+new_algorithm/*.pdf
+
+# Raw benchmark results, except the ones the code reads
+new_algorithm/profiles/**/raw/
+new_algorithm/results/*
+!new_algorithm/results/psd_judge_4096.npz
+!new_algorithm/results/psd_judge_16384.npz
+!new_algorithm/results/conjugate_snr_4096.npz
+!new_algorithm/results/extra_snr_*.npz

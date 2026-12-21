@@ -1258,9 +1258,19 @@ def spectral_correlation_to_coherence(psd, spectral_correlation, f, alpha, conju
 
     return coherence
 
+def rect_pulse_spectrum(f, Tk):
+    """Spectrum of a sampled rectangular pulse of Tk samples, aliasing included."""
+    f = np.asarray(f, dtype=float)
+    x = np.multiply(np.pi, f, out=np.empty_like(f))
+    denominator, out = np.sin(x), np.sin(np.multiply(Tk, x, out=x), out=x)
+    small = np.abs(denominator) < 1e-7                  # limit near whole f, as scipy.special.diric for float64
+    np.divide(out, denominator, out=out, where=~small)
+    out[small] = Tk * (-1.0)**(np.rint(f[small])*(Tk - 1))
+    return out[()]
+
 def calculate_bpsk_scf(number_of_points, alpha_slices, Tk, f_offset, conjugate=False, coherence=False, plot=False):
     """
-    Calculates the theoretical Spectral Correlation Function (SCF) for a baseband
+    Calculates the theoretical Spectral Correlation Function (SCF) for a sampled baseband
     BPSK signal with rectangular pulse shaping and a carrier frequency offset.
 
     The SCF of a signal with a frequency offset is the original SCF shifted in
@@ -1269,7 +1279,7 @@ def calculate_bpsk_scf(number_of_points, alpha_slices, Tk, f_offset, conjugate=F
     Args:
         f_grid (ndarray): 2D meshgrid of frequencies.
         alpha_grid (ndarray): 2D meshgrid of cyclic frequencies.
-        Tk (float): The symbol period in samples.
+        Tk (int): The symbol period in samples.
         f_offset (float): The carrier frequency offset.
 
     Returns:
@@ -1284,15 +1294,14 @@ def calculate_bpsk_scf(number_of_points, alpha_slices, Tk, f_offset, conjugate=F
     # Apply the frequency offset to the entire frequency grid
     f_shifted_grid = f_grid - f_offset
     
-    # np.sinc(x) is defined as sin(pi*x)/(pi*x)
     if conjugate:
-        term1 = Tk * np.sinc((f_shifted_grid + alpha_grid/2) * Tk)
-        term2 = Tk * np.sinc((alpha_grid/2 - f_grid - f_offset) * Tk)
+        term1 = rect_pulse_spectrum(f_shifted_grid + alpha_grid/2, Tk)
+        term2 = rect_pulse_spectrum(alpha_grid/2 - f_grid - f_offset, Tk)
         significant_slices = 1/Tk * np.arange(-20, 20) + 2*f_offset; 
     
     else:
-        term1 = Tk * np.sinc((f_shifted_grid + alpha_grid/2) * Tk)
-        term2 = Tk * np.sinc((f_shifted_grid - alpha_grid/2) * Tk)
+        term1 = rect_pulse_spectrum(f_shifted_grid + alpha_grid/2, Tk)
+        term2 = rect_pulse_spectrum(f_shifted_grid - alpha_grid/2, Tk)
         significant_slices = 1/Tk * np.arange(-20, 20)
 
     significant_slices = np.round(significant_slices[np.abs(significant_slices) < 1], 4)
@@ -1325,11 +1334,11 @@ def bpsk_scf_signed(f, alpha, Tk, f_offset, conjugate=False):
     frequency, set by the symbol timing (and by the carrier phase for the conjugate
     SCD). calculate_bpsk_scf gives the magnitude of the same expression on a grid.
     """
-    term1 = Tk * np.sinc((f - f_offset + alpha/2) * Tk)
+    term1 = rect_pulse_spectrum(f - f_offset + alpha/2, Tk)
     if conjugate:
-        term2 = Tk * np.sinc((alpha/2 - f - f_offset) * Tk)
+        term2 = rect_pulse_spectrum(alpha/2 - f - f_offset, Tk)
     else:
-        term2 = Tk * np.sinc((f - f_offset - alpha/2) * Tk)
+        term2 = rect_pulse_spectrum(f - f_offset - alpha/2, Tk)
 
     return 1/Tk * term1 * term2
 
@@ -2157,3 +2166,354 @@ def window_resolution_test(scf_func, name="algorithm", windows=None, Np=64, L=16
 
     return results, pairs
 
+
+
+def window_response(window, offset, M=512):
+    """Amplitude of a window's spectrum `offset` bins of 1/M from its centre, relative to the centre."""
+    w = get_window(window, M)
+    phase = np.exp(-2j * np.pi * np.outer(np.atleast_1d(offset), np.arange(M)) / M)
+    return np.abs(phase @ w) / np.sum(w)
+
+
+def window_enbw(window, M=4096):
+    """Equivalent noise bandwidth of a window, in bins of 1/M."""
+    w = get_window(window, M)
+    return M * np.sum(w**2) / np.sum(w)**2
+
+
+def _amplitude_db(x):
+    """20 log10: |S| is taken as an amplitude, as in resolution_test and in Harris's window tables."""
+    return 20 * np.log10(x)
+
+
+def _expected_response(window, axis, offset, Np, L, N, fam):
+    """Theoretical response `offset` bins from a bin centre (squared for the FAM along f)."""
+    if axis == "f":
+        return window_response(window, offset, Np) ** (2 if fam else 1)
+    return window_response(window, offset, N // L if fam else N)
+
+
+def _scalloping_profile(func_lambda, axis, offsets, Np, L, N, fam):
+    """Peak |S| of a noise-free feature `offsets` bins above a bin centre, relative to the first offset."""
+    n = np.arange(N)
+    centre, f_a = np.rint(0.2 * Np) / Np, np.rint(0.1 * Np) / Np      # on a bin of both grids (N a multiple of Np)
+    bin_width = 1 / Np if axis == "f" else 1 / N
+    peaks = []
+    for offset in offsets:
+        position = centre + offset * bin_width
+        x = np.exp(2j * np.pi * (position if axis == "f" else f_a + position) * n)
+        if axis == "alpha":
+            x = x + np.exp(2j * np.pi * f_a * n)
+        S, f, alpha = func_lambda(x, Np=Np, L=L, conjugate=False) if fam else func_lambda(x, Np=Np, conjugate=False)
+        S, f, alpha = (np.asarray(v).ravel() for v in (S, f, alpha))
+        if axis == "f":
+            keep = (np.abs(alpha) < 0.5 / N) & (np.abs(f - position) < 1.5 / Np)
+        else:
+            keep = (np.abs(alpha - position) < 1.5 / N) & (np.abs(f - f_a - position / 2) < 1.5 / Np)
+        peaks.append(np.max(np.abs(S[keep])))
+    return np.array(peaks) / peaks[0]
+
+
+def _scalloping_loss(func_lambda, axis, Np, L, N, fam, steps=16):
+    """Scalloping loss (dB) along one axis: at each offset, the worst, and the average over position."""
+    if N % Np or (fam and N % L):
+        raise ValueError("N must be a multiple of Np, and of L for the FAM, so that the feature can start on a bin")
+    if steps % 2:
+        raise ValueError("steps must be even, so that the feature is measured halfway between bins")
+    offsets = np.linspace(0, 1, steps + 1)
+    amplitude = _scalloping_profile(func_lambda, axis, offsets, Np, L, N, fam)
+    loss = -_amplitude_db(amplitude)
+    return {"offset": offsets, "loss": loss, "worst": max(loss.max(), 0.0),
+            "mean": max(-_amplitude_db(np.trapezoid(amplitude, offsets)), 0.0)}
+
+
+def scalloping_test(func_lambda, name="algorithm", Np=64, L=16, N=4096, fam=False, steps=16, window_1=None,
+                    window_2=None, plot=True):
+    """Scalloping loss (dB) of a feature moved from one bin to the next, along f and along alpha."""
+    results = {key: _scalloping_loss(func_lambda, axis, Np, L, N, fam, steps)
+               for axis, key in (("f", "frequency"), ("alpha", "cycle_frequency"))}
+
+    print(f"{name} (N = {N}, Np = {Np}):")
+    for key in results:
+        print(f"  {key.replace('_', ' ')} scalloping loss: {results[key]['worst']:.2f} dB halfway between bins,"
+              f" {results[key]['mean']:.2f} dB on average")
+
+    if plot:
+        fig, axes = plt.subplots(1, 2, figsize=(10, 3.5), sharey=True)
+        grid = np.linspace(0, 1, 201)
+        for ax, key, axis, symbol, unit, window in ((axes[0], "frequency", "f", "f", "1/N_p", window_1),
+                                                    (axes[1], "cycle_frequency", "alpha", "\\alpha", "1/N", window_2)):
+            if window is not None:
+                squared = " squared" if fam and axis == "f" else ""
+                for bin_index, label in ((0, f"Each bin's {_window_label(window)} response{squared}"), (1, None)):
+                    response = _expected_response(window, axis, grid - bin_index, Np, L, N, fam)
+                    ax.plot(grid, _amplitude_db(np.maximum(response, 1e-6)),
+                            color="0.6", linewidth=1, label=label)
+            ax.plot(results[key]["offset"], -results[key]["loss"], "o", color=SERIES_COLORS[0], markersize=5, label="Measured")
+            ax.set_xlabel(f"Feature position in ${symbol}$ (bins of ${unit}$)")
+            ax.set_title(f"{key.replace('_', ' ').capitalize()}: {results[key]['worst']:.2f} dB worst,"
+                         f" {results[key]['mean']:.2f} dB on average", fontsize=10)
+            ax.grid(axis="y", alpha=0.3)
+            ax.legend(fontsize=8, loc="lower center")
+        deepest = max(results[key]["worst"] for key in results)
+        axes[0].set_ylim(-max(6, 1.5 * deepest), 0.4)
+        axes[0].set_ylabel("|S| relative to a feature on a bin (dB)")
+        fig.suptitle(f"{name} scalloping test (N = {N}, Np = {Np})")
+        fig.tight_layout()
+        plt.show()
+
+    return results
+
+
+SERIES_COLORS = ("#257de0", "#f47230")          # window_1 = a(n), window_2 = g(n)
+
+
+def window_scalloping_test(scf_func, name="algorithm", windows=None, Np=64, L=16, N=4096, fam=False, plot=True):
+    """Scalloping loss (dB) of each window, as window_1 along f and as window_2 along alpha."""
+    from functools import partial
+
+    windows = WINDOW_LIST if windows is None else windows
+    rows = []
+    for window in windows:
+        row = {"window": _window_label(window)}
+        for key, axis, which, other in (("frequency", "f", "window_1", "window_2"),
+                                        ("cycle_frequency", "alpha", "window_2", "window_1")):
+            result = _scalloping_loss(partial(scf_func, **{which: window, other: "boxcar"}), axis, Np, L, N, fam)
+            row[key], row[f"{key}_mean"] = result["worst"], result["mean"]
+            row[f"{key}_theory"] = -_amplitude_db(_expected_response(window, axis, 0.5, Np, L, N, fam)[0])
+        row["enbw_db"] = 10 * np.log10(window_enbw(window))
+        rows.append(row)
+    results = pd.DataFrame(rows).set_index("window")
+    print(results.round(2).to_string())
+
+    if plot:
+        fig, axes = plt.subplots(1, 2, figsize=(10, 4.2), sharey=True)
+        x = np.arange(len(results))
+        for ax, key, title, color in ((axes[0], "frequency", "Frequency (window_1), features narrower than $1/N_p$", SERIES_COLORS[0]),
+                                      (axes[1], "cycle_frequency", "Cycle frequency (window_2)", SERIES_COLORS[1])):
+            ax.vlines(x, 0, results[key], color=color, linewidth=2, alpha=0.35)
+            ax.plot(x, results[key], "o", color=color, markersize=7, label="Halfway between bins")
+            ax.plot(x, results[f"{key}_mean"], "o", color=color, markerfacecolor="white", markersize=6,
+                    label="Average over position")
+            ax.plot(x, results[f"{key}_theory"], linestyle="none", marker="_", markersize=16, color="0.2",
+                    label="Expected from the window")
+            ax.set_xticks(x, results.index, rotation=70, ha="right", fontsize=8)
+            ax.set_title(title, fontsize=10)
+            ax.grid(axis="y", alpha=0.3)
+            ax.set_axisbelow(True)
+            ax.legend(fontsize=8)
+        axes[0].set_ylabel("Scalloping loss (dB)")
+        axes[0].set_ylim(bottom=0)
+        fig.suptitle(f"{name} window scalloping test (N = {N}, Np = {Np})")
+        fig.tight_layout()
+        plt.show()
+
+    return results
+
+
+def window_summary(scalloping, resolution, leakage, name="algorithm", sort_by="cycle_frequency", plot=True):
+    """Resolution, cycle leakage and scalloping loss of every window side by side, in both positions."""
+    windows = list(resolution.index)
+    leakage = np.asarray(leakage)
+    if list(scalloping.index) != windows or leakage.shape != (len(windows), len(windows)):
+        raise ValueError("scalloping, resolution and leakage must be for the same windows, in the same order")
+    if sort_by not in ("frequency", "cycle_frequency"):
+        raise ValueError('sort_by must be "frequency" or "cycle_frequency"')
+    best_a, best_g = np.unravel_index(np.argmin(leakage), leakage.shape)
+    relative = _amplitude_db(leakage / leakage.min())
+    summary = pd.DataFrame({
+        "resolution_a": resolution["frequency"], "resolution_g": resolution["cycle_frequency"],
+        "leakage_a": relative[:, best_g], "leakage_g": relative[best_a],
+        "scalloping_a": scalloping["frequency"], "scalloping_g": scalloping["cycle_frequency"]})
+    summary["loss_mean"] = summary["leakage_g"] + scalloping["cycle_frequency_mean"]
+    summary["loss_worst"] = summary["leakage_g"] + scalloping["cycle_frequency"]
+    summary = summary.sort_values("resolution_g" if sort_by == "cycle_frequency" else "resolution_a", kind="stable")
+    print(summary.round(2).to_string())
+
+    if plot:
+        ink, muted = "#191919", "#666666"
+        fig, axes = plt.subplots(1, 4, figsize=(12, 5.6), sharey=True, gridspec_kw={"width_ratios": [1, 1, 1, 1.25]})
+        y = np.arange(len(summary))
+        roles = (("a", SERIES_COLORS[0], -0.16, "o", "as a(n), window_1"),
+                 ("g", SERIES_COLORS[1], 0.16, "D", "as g(n), window_2"))
+        panels = (("resolution", "Resolution", "bins ($1/N_p$ for a, $1/N$ for g)"),
+                  ("leakage", "Cycle leakage", f"dB above a = {windows[best_a]}, g = {windows[best_g]}"),
+                  ("scalloping", "Scalloping loss", "dB, halfway between bins"))
+        for ax, (column, title, unit) in zip(axes, panels):
+            for role, color, shift, marker, label in roles:
+                ax.plot(summary[f"{column}_{role}"], y + shift, marker, color=color, markersize=6.5,
+                        markeredgecolor="white", markeredgewidth=0.6, label=label, clip_on=False, zorder=3)
+            ax.set_title(title, fontsize=11, color=ink, loc="left")
+            ax.set_xlabel(unit, fontsize=9, color=muted)
+            ax.set_xlim(left=0)
+        ax = axes[3]
+        color = SERIES_COLORS[1]
+        ax.hlines(y, summary["leakage_g"], summary["loss_worst"], color=color, linewidth=3, alpha=0.35, zorder=2)
+        ax.plot(summary["leakage_g"], y, "|", color=color, markersize=10, markeredgewidth=2, clip_on=False,
+                label="Feature on a bin", zorder=3)
+        ax.plot(summary["loss_mean"], y, "D", color="white", markeredgecolor=color, markersize=5.5,
+                label="Average", zorder=3)
+        ax.plot(summary["loss_worst"], y, "D", color=color, markeredgecolor="white", markeredgewidth=0.6,
+                markersize=6.5, label="Halfway between bins", zorder=3)
+        for row, value in zip(y, summary["loss_worst"]):
+            ax.annotate(f"{value:.1f}", (value, row), xytext=(7, 0), textcoords="offset points", va="center",
+                        fontsize=8, color=muted)
+        ax.set_title("Leakage + scalloping of g(n)", fontsize=11, color=ink, loc="left")
+        ax.set_xlabel("dB lost towards the leakage (lower is better)", fontsize=9, color=muted)
+        ax.set_xlim(0, summary["loss_worst"].max() * 1.12)
+        for ax in axes:
+            ax.set_yticks(y, summary.index, fontsize=9)
+            ax.tick_params(axis="y", length=0)
+            ax.tick_params(axis="x", labelsize=8, colors=muted)
+            ax.hlines(y, 0, 1, transform=ax.get_yaxis_transform(), color="#ececec", linewidth=0.8, zorder=0)
+            ax.spines[["top", "right", "left"]].set_visible(False)
+            ax.spines["bottom"].set_color("#c8c8c8")
+        axes[0].set_ylim(len(summary) - 0.4, -0.6)
+        fig.suptitle(f"{name} windows: resolution, cycle leakage and scalloping loss", x=0.01, ha="left", fontsize=13,
+                     color=ink)
+        fig.tight_layout(rect=(0, 0.06, 1, 1))
+        handles, labels = axes[0].get_legend_handles_labels()
+        fig.legend(handles, labels, loc="lower left", ncol=2, frameon=False, fontsize=9, bbox_to_anchor=(0.06, 0))
+        handles, labels = axes[3].get_legend_handles_labels()
+        fig.legend(handles, labels, loc="lower right", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.995, 0))
+        plt.show()
+
+    return summary
+
+
+# Wide, medium and narrow features in f, with similar peaks at equal power
+HEIGHT_SIGNALS = (("rect_bpsk", 0.1), "srrc_16qam", "srrc_qpsk")
+
+
+def _height_signal(signal, conjugate):
+    """Row name, catalogue name, cycle frequency and plot label of an entry of `signals` in feature_height_test."""
+    from .signals import SIGNALS
+    if not isinstance(signal, str):
+        signal, target = signal
+        return f"{signal}@{target:g}", signal, target, f"{SIGNALS[signal].label}, $\\alpha$ = {target:g}"
+    target = SIGNALS[signal].roc_alpha_c if conjugate else SIGNALS[signal].roc_alpha_nc
+    if target is None:
+        raise ValueError(f"{signal} has no {'conjugate' if conjugate else 'non-conjugate'} feature")
+    return signal, signal, target, f"{SIGNALS[signal].label}, $\\alpha$ = {target:g}"
+
+
+def feature_height_test(func_lambda, name="algorithm", signals=HEIGHT_SIGNALS, Np=64, L=16, N=4096, snr=0, runs=50,
+                        conjugate=False, fam=False, seed=2026, average_position=True, plot=True):
+    """Height (dB) of the peak of the mean complex SCD above the average cycle leakage, at equal signal power."""
+    from .signals import CFO, F_SYM, expected_cycle_frequencies, make_signal
+
+    if average_position and N % Np:
+        raise ValueError("N must be a multiple of Np to average over the position of the feature")
+    centre = 2 * CFO if conjugate else 0.0
+    rows, labels, scales = [], [], {}
+    for entry in signals:
+        key, signal, target, label = _height_signal(entry, conjugate)
+        if conjugate and signal == "gmsk":
+            raise ValueError("the conjugate feature of GMSK changes sign between runs, so it cannot be averaged")
+        labels.append(label)
+        rng = np.random.default_rng(seed)
+        region, mean, leakage = None, 0, np.zeros((runs, 2))
+        for run in range(runs):
+            x, clean = make_signal(signal, N, snr=snr, rng=rng)
+            options = {"Np": Np, "conjugate": conjugate, **({"L": L} if fam else {})}
+            S, _, alpha = func_lambda(x / np.sqrt(np.mean(np.abs(clean) ** 2)), **options)
+            S = np.asarray(S).ravel()
+            if region is None:                                  # the grid is the same on every call
+                if not np.iscomplexobj(S):
+                    raise ValueError("the estimator has to return the complex S, not its magnitude")
+                alpha = np.asarray(alpha).ravel()
+                distance = np.abs(alpha - centre)
+                region = (distance > 1 / N) & (distance < F_SYM - 1 / N)
+                for known in expected_cycle_frequencies(signal, conjugate):     # e.g. MSK has some inside
+                    region &= np.abs((alpha if conjugate else np.abs(alpha)) - known) > 1 / N   # non-conjugate lists alpha > 0 only
+                near = region & (distance < F_SYM / 2)
+                feature = np.abs(alpha - np.rint(target * N) / N) <= 0.5 / N + 1e-12
+                if not feature.any() or not near.any():
+                    raise ValueError(f"the estimator has no output at alpha = {target} or in the leakage region")
+            mean = mean + S[feature] / runs
+            leakage[run] = np.abs(S[region]).mean(), np.abs(S[near]).max()
+        peak, (average, worst) = np.abs(mean).max(), leakage.mean(axis=0)
+        offset = round(abs(target * N - np.rint(target * N)), 6)
+        if average_position:
+            if offset not in scales:                            # relative to the first position, the signal's own
+                positions = [offset, 0.05, 0.15, 0.25, 0.35, 0.45]
+                scales[offset] = _scalloping_profile(func_lambda, "alpha", positions, Np, L, N, fam)[1:].mean()
+            peak = peak * scales[offset]
+        rows.append({"signal": key, "alpha": target, "offset": offset, "peak": peak, "leakage": average,
+                     "height": _amplitude_db(peak / average), "height_worst": _amplitude_db(peak / worst)})
+    results = pd.DataFrame(rows).set_index("signal")
+    print(f"{name} feature height (N = {N}, Np = {Np}, {snr} dB):")
+    print(results.round(3).to_string())
+
+    if plot:
+        fig, ax = plt.subplots(figsize=(6.5, 1.5 + 0.5 * len(results)))
+        y = np.arange(len(results))
+        ax.hlines(y, 0, results["height"], color=SERIES_COLORS[0], linewidth=2, alpha=0.35)
+        ax.plot(results["height"], y, "o", color=SERIES_COLORS[0], markersize=8)
+        for row, value in zip(y, results["height"]):
+            ax.annotate(f"{value:.1f}", (value, row), xytext=(8, 0), textcoords="offset points", va="center", fontsize=9)
+        ax.set_yticks(y, labels)
+        ax.set_ylim(len(results) - 0.5, -0.5)
+        ax.set_xlim(min(0, results["height"].min() * 1.1), max(1, results["height"].max() * 1.12))
+        ax.set_xlabel("Feature height above the average cycle leakage (dB)")
+        ax.set_title(f"{name} feature height (N = {N}, Np = {Np}, {snr} dB)"
+                     + ("\naveraged over the position between bins" if average_position else ""), fontsize=10)
+        ax.grid(axis="x", alpha=0.3)
+        fig.tight_layout()
+        plt.show()
+
+    return results
+
+
+def window_feature_height_test(scf_func, name="algorithm", windows=None, window_1="flattop", window_2="boxcar",
+                               signals=HEIGHT_SIGNALS, Np=64, L=16, N=4096, snr=0, runs=50, conjugate=False,
+                               fam=False, average_position=True, plot=True):
+    """feature_height_test for each window as a(n) with g(n) = `window_2`, and as g(n) with a(n) = `window_1`."""
+    import contextlib
+    import io
+    from functools import partial
+
+    entries = [_height_signal(signal, conjugate) for signal in signals]
+    windows = sorted(WINDOW_LIST if windows is None else windows, key=window_width)
+    labels = [_window_label(window) for window in windows]
+    tables = {}
+    for window, label in zip(windows, labels):
+        for position, pair in (("a", (window, window_2)), ("g", (window_1, window))):
+            with contextlib.redirect_stdout(io.StringIO()):
+                tables[position, label] = feature_height_test(
+                    partial(scf_func, window_1=pair[0], window_2=pair[1]), name=name, signals=signals, Np=Np, L=L,
+                    N=N, snr=snr, runs=runs, conjugate=conjugate, fam=fam,
+                    average_position=average_position, plot=False)
+    results = pd.concat(tables, names=["position", "window"])
+    print(results["height"].unstack(["position", "signal"]).loc[labels].sort_index(axis=1).round(2).to_string())
+
+    if plot:
+        fig, axes = plt.subplots(1, 2, figsize=(10, 5.4), sharex=True, sharey=True)
+        y = np.arange(len(windows))
+        styles = list(zip(entries, ("#257de0", "#f47230", "#00b894", "#6a4ce2"), "oDs^"))
+        for ax, position, title in ((axes[0], "a", f"As a(n), with {_window_label(window_2)} g(n)"),
+                                    (axes[1], "g", f"As g(n), with {_window_label(window_1)} a(n)")):
+            for (signal, _, _, label), color, marker in styles:
+                height = results["height"].loc[position].xs(signal, level="signal").loc[labels]
+                ax.plot(height, y, color=color, linewidth=1, alpha=0.35, zorder=1)
+                ax.plot(height, y, marker, color=color, markersize=6.5, markeredgecolor="white", markeredgewidth=0.6,
+                        label=label, zorder=3)
+                ax.plot(height.max(), np.argmax(height), "o", markersize=14, markerfacecolor="none",
+                        markeredgecolor=color, markeredgewidth=1.2, zorder=2)
+            ax.set_title(title, fontsize=11, loc="left")
+            ax.set_xlabel("Feature height above the average cycle leakage (dB)", fontsize=9)
+            ax.hlines(y, 0, 1, transform=ax.get_yaxis_transform(), color="#ececec", linewidth=0.8, zorder=0)
+            ax.spines[["top", "right", "left"]].set_visible(False)
+            ax.tick_params(axis="y", length=0)
+        axes[0].set_yticks(y, labels, fontsize=9)
+        axes[0].set_ylim(len(windows) - 0.4, -0.6)
+        axes[0].set_ylabel("Window, from narrow to wide main lobe", fontsize=9)
+        handles, names = axes[0].get_legend_handles_labels()
+        fig.suptitle(f"{name} feature height in the SCD (N = {N}, Np = {Np}, {snr} dB"
+                     + (", averaged over the position between bins)" if average_position else ")"), x=0.01, ha="left", fontsize=12)
+        fig.tight_layout(rect=(0, 0.05, 1, 1))
+        fig.legend(handles, names, loc="lower left", ncol=4, frameon=False, fontsize=9, bbox_to_anchor=(0.08, 0))
+        fig.text(0.99, 0.018, "Ring: highest for that signal", ha="right", fontsize=9, color="0.35")
+        plt.show()
+
+    return results

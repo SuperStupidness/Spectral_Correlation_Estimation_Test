@@ -10,6 +10,7 @@ Extra Functions:
 - Cyclic Domain Plot for Extra Validation
 - Spectral Coherence Validation
 - Phase Structure Test (the validation test compares magnitudes only; this one checks the sign and phase of the estimate)
+- Quick estimator and parameter recommendation based on N (signal length), max memory, max storage and max runtime in parameter selection example notebook
 
 ## Recommended Usage Order
 1. Validation (including coherence and cyclic domain profile)
@@ -20,10 +21,11 @@ Extra Functions:
 
 4. Performance/Robustness Test
 
+5. Create profile in parameter selection example
+
 ## Available Algorithm Implemetations
 
-- Strip Spectral Correlation Algorithm (SSCA) [1]
-- FFT Accumulation Method (FAM) [1]
+- Strip Spectral Correlation Algorithm (SSCA) and FFT Accumulation Method (FAM) [1]
 - Fast Spectral Correlation (FastSC) [2]
 - Spectral Correlation Function using 2D FFT (Scf 2D FFT) [3]
 - Sparse Strip Spectral Correlation Algorithm (S3CA) [4]
@@ -41,9 +43,19 @@ algorithm for cyclic spectrum estimation,” Tech. Rep., DEFENCE
 RESEARCH ESTABLISHMENT OTTAWA (ONTARIO), 1994.
 
 ## General Findings
-SSCA with flattop and boxcar window is best for general use. It has a good combination of speed and performance. FAM is best for speed and low memory usage with a performance trade-off. FastSC is good for fast analysis of small alpha range around 0, usually 0.01 fs or lower. SCF 2D FFT has the best performance/robustness but it has high memory usage (O(N^2) where N is the signal length).
+Best estimators, Np parameter, hop size, design parameters like type of window used and how to get Power Spectral Density (PSD) for coherence calculation change with signal length and types of signal. 
+
+We recommend using the parameter selection example notebook for estimators and parameters recommendation based on your constraints: signal of interest, signal length, maximum allowed memory, runtime and storage per coherence calculation. We have pre benchmarked the estimators (SSCA, FAM, Fast SCP) at all Np (N/Np >= 16), hop sizes (if available), coherence calculations (PSD using a=0, Barlett method, Welch, Daniell) and windows (scipy windows). The speed and memory values are results on a Linux (Mint 22.3 Cinnamon) laptop with i5 1235U and 16GB of RAM. If you want to calibrate those results to your hardware setup, we provided a calibrate function in section 6.4 at the bottom of parameter selection example notebook.
+
+Estimators that do not calculate the full principal SCD domain like (FastSC, Zoom SSCA, zoom FAM) are not included and will be compared using a different set of tests. (Coming soon)
 
 ## Updates
+
+20/12/2026
+
+- Create parameter selection example notebook that recommends estimators and parameters (Np, hop size, PSD used for coherence calculation)
+- Include pre benchmarked result json for recommendation notebook 
+- Recommend ipywidgets and widgetsnbextension for parameter selection notebook
 
 04/11/2026
 
